@@ -28,7 +28,9 @@ class NFCHostApduService : HostApduService() {
     }
 
     private var selectedAid: ByteArray? = null
-    private var ndefMessage: ByteArray = SAMPLE_NDEF
+
+    private val currentNdefMessage: ByteArray
+        get() = NfcEmulationManager.currentPayload ?: SAMPLE_NDEF
 
     override fun onDeactivated(reason: Int) {
         Log.d(TAG, "HCE Deactivated: $reason")
@@ -58,9 +60,10 @@ class NFCHostApduService : HostApduService() {
     private fun handleReadBinary(commandApdu: ByteArray): ByteArray {
         val offset = ((commandApdu[2].toInt() and 0xFF) shl 8) or (commandApdu[3].toInt() and 0xFF)
         val length = commandApdu[4].toInt()
-        val response = if (offset < ndefMessage.size) {
-            val end = minOf(offset + length, ndefMessage.size)
-            ndefMessage.copyOfRange(offset, end)
+        val payload = currentNdefMessage
+        val response = if (offset < payload.size) {
+            val end = minOf(offset + length, payload.size)
+            payload.copyOfRange(offset, end)
         } else byteArrayOf()
         return response + SUCCESS_SW
     }
@@ -70,9 +73,10 @@ class NFCHostApduService : HostApduService() {
         val length = commandApdu[4].toInt()
         return if (commandApdu.size >= 5 + length) {
             val data = commandApdu.copyOfRange(5, 5 + length)
-            val newNdef = ndefMessage.copyOf(maxOf(ndefMessage.size, offset + length))
+            val payload = currentNdefMessage
+            val newNdef = payload.copyOf(maxOf(payload.size, offset + length))
             System.arraycopy(data, 0, newNdef, offset, length)
-            ndefMessage = newNdef
+            NfcEmulationManager.updatePayload(newNdef)
             Log.d(TAG, "NDEF updated at offset $offset, length $length")
             SUCCESS_SW
         } else FAILURE_SW

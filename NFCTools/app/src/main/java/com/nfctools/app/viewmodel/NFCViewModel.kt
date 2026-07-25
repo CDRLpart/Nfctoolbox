@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.nfctools.app.nfc.NFCManager
+import com.nfctools.app.nfc.NfcEmulationManager
 import com.nfctools.app.model.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -23,11 +24,14 @@ class NFCViewModel(application: Application) : AndroidViewModel(application) {
     val nfcSupported = mutableStateOf(nfcManager.isNfcSupported())
     val tagHistory = mutableStateListOf<TagHistoryEntry>()
     val copiedTagData = mutableStateOf<TagCopyData?>(null)
+    val importedRawFile = mutableStateOf<ImportedRawFile?>(null)
     val rawDump = mutableStateOf<String>("")
     val isLoading = mutableStateOf(false)
     val errorMessage = mutableStateOf<String?>(null)
     val successMessage = mutableStateOf<String?>(null)
     val pendingWrite = mutableStateOf<PendingWrite?>(null)
+    val emulationActive = mutableStateOf(false)
+    val emulationDescription = mutableStateOf<String?>(null)
 
     private val _events = MutableSharedFlow<NFCEvent>()
     val events: SharedFlow<NFCEvent> = _events
@@ -127,12 +131,12 @@ class NFCViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun pasteTag(tag: Tag) {
+    fun pasteTag(tag: Tag, truncateBytes: Int? = null) {
         val copyData = copiedTagData.value ?: return
         viewModelScope.launch {
             isLoading.value = true
             try {
-                val result = nfcManager.writeCopyData(tag, copyData)
+                val result = nfcManager.writeCopyData(tag, copyData, truncateBytes)
                 result.fold(
                     onSuccess = {
                         successMessage.value = "Tag pasted successfully!"
@@ -227,7 +231,68 @@ class NFCViewModel(application: Application) : AndroidViewModel(application) {
     fun clearCurrentTag() { currentTag.value = null }
     fun clearCopiedData() { copiedTagData.value = null }
     fun clearPendingWrite() { pendingWrite.value = null }
+    fun clearImportedRawFile() { importedRawFile.value = null }
+    fun setImportedRawFile(file: ImportedRawFile) { importedRawFile.value = file; successMessage.value = "Imported ${file.name}" }
     fun checkNfcStatus() { nfcEnabled.value = nfcManager.isNfcEnabled(); nfcSupported.value = nfcManager.isNfcSupported() }
     fun openNfcSettings() { nfcManager.openNfcSettings() }
+    fun parseRawFile(uri: android.net.Uri): Result<ImportedRawFile> = nfcManager.parseRawFile(uri, getApplication<Application>().contentResolver)
+
+    fun activateEmulation(payload: ByteArray, description: String) {
+        NfcEmulationManager.setPayload(payload, description)
+        emulationActive.value = true
+        emulationDescription.value = description
+        successMessage.value = "Tag emulation active: $description"
+    }
+
+    fun deactivateEmulation() {
+        NfcEmulationManager.clear()
+        emulationActive.value = false
+        emulationDescription.value = null
+        successMessage.value = "Tag emulation stopped"
+    }
+
+    fun getExportRawBytes(): ByteArray? {
+        return copiedTagData.value?.rawData?.let { source ->
+            if (source.isEmpty()) return null
+            source.fold(ByteArray(0)) { acc, bytes -> acc + bytes }
+        }
+    }
+
+    fun getExportRawHex(): String? {
+        return getExportRawBytes()?.let { nfcManager.bytesToHex(it) }
+    }
+
+    fun writeTextFile(uri: android.net.Uri, text: String) {
+        viewModelScope.launch {
+            isLoading.value = true
+            try {
+                nfcManager.writeTextFile(uri, text).fold(
+                    onSuccess = { successMessage.value = "Exported file successfully" },
+                    onFailure = { errorMessage.value = "Export failed: ${it.message}" }
+                )
+            } catch (e: Exception) {
+                errorMessage.value = "Export error: ${e.message}"
+            } finally {
+                isLoading.value = false
+            }
+        }
+    }
+
+    fun writeBytesFile(uri: android.net.Uri, bytes: ByteArray) {
+        viewModelScope.launch {
+            isLoading.value = true
+            try {
+                nfcManager.writeBytesFile(uri, bytes).fold(
+                    onSuccess = { successMessage.value = "Exported file successfully" },
+                    onFailure = { errorMessage.value = "Export failed: ${it.message}" }
+                )
+            } catch (e: Exception) {
+                errorMessage.value = "Export error: ${e.message}"
+            } finally {
+                isLoading.value = false
+            }
+        }
+    }
+
     fun bytesToHex(bytes: ByteArray): String = nfcManager.bytesToHex(bytes)
 }

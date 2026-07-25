@@ -2,14 +2,18 @@ package com.nfctools.app.nfc
 
 import android.app.Activity
 import android.app.PendingIntent
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
+import android.net.Uri
 import android.nfc.NdefMessage
 import android.nfc.NdefRecord
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.tech.*
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import com.nfctools.app.model.*
@@ -124,7 +128,8 @@ class NFCManager(private val context: Context) {
                 NdefMessageInfo(
                     records = msg.records.map { parseNdefRecord(it) },
                     type = ndef.type ?: "Unknown",
-                    size = msg.toByteArray().size
+                    size = msg.toByteArray().size,
+                    rawBytes = msg.toByteArray()
                 )
             }
         } catch (e: Exception) {
@@ -392,10 +397,10 @@ class NFCManager(private val context: Context) {
             WriteType.URI -> createUriRecord(payload.data)
             WriteType.CONTACT -> createContactRecord(payload.data)
             WriteType.WIFI -> createWifiRecord(payload.data)
-            WriteType.RAW_NDEF -> createRawNdefRecord(payload.data)
-            WriteType.RAW_DATA -> createMimeRecord(payload.data, payload.mimeType ?: "application/octet-stream")
+            WriteType.RAW_NDEF -> createRawNdefRecord(payload)
+            WriteType.RAW_DATA -> createMimeRecord(payload)
             WriteType.SMART_POSTER -> createSmartPosterRecord(payload.data)
-            WriteType.MIME -> createMimeRecord(payload.data, payload.mimeType ?: "application/octet-stream")
+            WriteType.MIME -> createMimeRecord(payload)
         }
         return NdefMessage(record)
     }
@@ -422,12 +427,17 @@ class NFCManager(private val context: Context) {
             ByteArray(0), wifiConfig.toByteArray(Charset.forName("UTF-8")))
     }
 
-    private fun createRawNdefRecord(hexData: String): NdefRecord {
-        return NdefRecord(NdefRecord.TNF_UNKNOWN, ByteArray(0), ByteArray(0), hexToBytes(hexData))
+    private fun createRawNdefRecord(payload: WritePayload): NdefRecord {
+        val bytes = payload.rawBytes ?: hexToBytes(payload.data)
+        return NdefRecord(NdefRecord.TNF_UNKNOWN, ByteArray(0), ByteArray(0), bytes)
     }
 
-    private fun createMimeRecord(data: String, mimeType: String): NdefRecord {
-        return NdefRecord.createMime(mimeType, data.toByteArray(Charset.forName("UTF-8")))
+    private fun createMimeRecord(payload: WritePayload): NdefRecord {
+        return if (payload.rawBytes != null) {
+            NdefRecord.createMime(payload.mimeType ?: "application/octet-stream", payload.rawBytes)
+        } else {
+            NdefRecord.createMime(payload.mimeType ?: "application/octet-stream", payload.data.toByteArray(Charset.forName("UTF-8")))
+        }
     }
 
     private fun createSmartPosterRecord(data: String): NdefRecord {
@@ -525,17 +535,20 @@ class NFCManager(private val context: Context) {
             if (rawData.isEmpty() && ndefMessage == null) {
                 return@withContext Result.failure(Exception("Tag type not supported for copying"))
             }
+            val sourceSize = calculateCopySize(rawData, ndefMessage)
             Result.success(TagCopyData(sourceId = bytesToHex(tag.id), techType = techType,
-                rawData = rawData, ndefMessage = ndefMessage))
+                rawData = rawData, ndefMessage = ndefMessage, sourceSize = sourceSize))
         } catch (e: Exception) {
             Log.e(TAG, "Copy error", e)
             Result.failure(e)
         }
     }
 
-    suspend fun writeCopyData(tag: Tag, copyData: TagCopyData): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun writeCopyData(tag: Tag, copyData: TagCopyData, truncateBytes: Int? = null): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            copyData.ndefMessage?.let { bytes ->
+            val writeData = truncateBytes?.let { truncateCopyData(copyData, it) } ?: copyData
+
+            writeData.ndefMessage?.let { bytes ->
                 val ndef = Ndef.get(tag)
                 if (ndef != null && ndef.isWritable) {
                     ndef.connect()
@@ -545,7 +558,7 @@ class NFCManager(private val context: Context) {
                 }
             }
 
-            if ("MifareClassic" in tag.techList.map { it.substringAfterLast('.') } && copyData.techType == "MifareClassic") {
+            if ("MifareClassic" in tag.techList.map { it.substringAfterLast('.') } && writeData.techType == "MifareClassic") {
                 MifareClassic.get(tag)?.let { mifare ->
                     try {
                         mifare.connect()
@@ -571,11 +584,11 @@ class NFCManager(private val context: Context) {
                 }
             }
 
-            if ("MifareUltralight" in tag.techList.map { it.substringAfterLast('.') } && copyData.techType == "MifareUltralight") {
+            if ("MifareUltralight" in tag.techList.map { it.substringAfterLast('.') } && writeData.techType == "MifareUltralight") {
                 MifareUltralight.get(tag)?.let { ultralight ->
                     try {
                         ultralight.connect()
-                        copyData.rawData.forEachIndexed { chunkIndex, chunk ->
+                        writeData.rawData.forEachIndexed { chunkIndex, chunk ->
                             val pageStart = chunkIndex * 4
                             if (chunk.size == 16) {
                                 for (pageOffset in 0 until 4) {
@@ -596,6 +609,31 @@ class NFCManager(private val context: Context) {
             Log.e(TAG, "Write copy error", e)
             Result.failure(e)
         }
+    }
+
+    private fun calculateCopySize(rawData: List<ByteArray>, ndefMessage: ByteArray?): Int {
+        return ndefMessage?.size ?: rawData.sumOf { it.size }
+    }
+
+    private fun truncateCopyData(copyData: TagCopyData, maxBytes: Int): TagCopyData {
+        if (maxBytes <= 0) return copyData.copy(rawData = emptyList(), ndefMessage = null, sourceSize = 0)
+        val truncatedNdef = copyData.ndefMessage?.let {
+            if (it.size <= maxBytes) it else it.copyOf(maxBytes)
+        }
+        val truncatedRaw = if (copyData.rawData.isEmpty()) {
+            emptyList()
+        } else {
+            val chunks = mutableListOf<ByteArray>()
+            var total = 0
+            for (chunk in copyData.rawData) {
+                if (total + chunk.size > maxBytes) break
+                chunks.add(chunk)
+                total += chunk.size
+            }
+            chunks
+        }
+        val truncatedSize = calculateCopySize(truncatedRaw, truncatedNdef)
+        return copyData.copy(rawData = truncatedRaw, ndefMessage = truncatedNdef, sourceSize = truncatedSize)
     }
 
     // ==================== PROTECTION ====================
@@ -797,7 +835,71 @@ class NFCManager(private val context: Context) {
     }
 
     fun hexToBytes(hex: String): ByteArray {
-        val cleanHex = hex.replace(" ", "").replace(":", "")
+        val cleanHex = hex.replace(" ", "").replace(":", "").replace("\n", "")
         return cleanHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    }
+
+    fun parseRawFile(uri: Uri, contentResolver: ContentResolver): Result<ImportedRawFile> {
+        return try {
+            val fileName = queryDisplayName(contentResolver, uri) ?: uri.lastPathSegment ?: "imported"
+            val extension = fileName.substringAfterLast('.', "").lowercase()
+            val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return Result.failure(Exception("Unable to open file"))
+            val bytes = when (extension) {
+                "hex" -> hexToBytes(String(rawBytes, Charset.forName("UTF-8")).trim())
+                "txt" -> {
+                    val text = String(rawBytes, Charset.forName("UTF-8")).trim()
+                    if (text.matches(Regex("^[0-9A-Fa-f\\s]+$"))) {
+                        hexToBytes(text)
+                    } else {
+                        text.toByteArray(Charset.forName("UTF-8"))
+                    }
+                }
+                else -> rawBytes
+            }
+            val displayHex = bytesToHex(bytes)
+            val sourceType = when (extension) {
+                "bin" -> "BIN"
+                "hex" -> "HEX"
+                "txt" -> "TXT"
+                else -> "RAW"
+            }
+            Result.success(ImportedRawFile(name = fileName, bytes = bytes, displayHex = displayHex, sourceType = sourceType))
+        } catch (e: Exception) {
+            Log.e(TAG, "Error importing raw file", e)
+            Result.failure(e)
+        }
+    }
+
+    private fun queryDisplayName(contentResolver: ContentResolver, uri: Uri): String? {
+        var name: String? = null
+        val cursor: Cursor? = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        cursor?.use {
+            if (it.moveToFirst()) {
+                name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+            }
+        }
+        return name
+    }
+
+    suspend fun writeTextFile(uri: Uri, text: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charset.forName("UTF-8"))) }
+                ?: return@withContext Result.failure(Exception("Unable to open output stream"))
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error writing text file", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun writeBytesFile(uri: Uri, bytes: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ?: return@withContext Result.failure(Exception("Unable to open output stream"))
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error writing bytes file", e)
+            Result.failure(e)
+        }
     }
 }

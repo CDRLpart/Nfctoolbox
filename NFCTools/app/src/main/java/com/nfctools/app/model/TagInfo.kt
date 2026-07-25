@@ -21,7 +21,8 @@ data class TagInfo(
 data class NdefMessageInfo(
     val records: List<NdefRecordInfo>,
     val type: String,
-    val size: Int
+    val size: Int,
+    val rawBytes: ByteArray? = null
 ) : Parcelable
 
 @Parcelize
@@ -142,6 +143,7 @@ data class NdefTechInfo(
 data class WritePayload(
     val type: WriteType,
     val data: String,
+    val rawBytes: ByteArray? = null,
     val mimeType: String? = null,
     val language: String = "en"
 ) : Parcelable
@@ -151,11 +153,21 @@ enum class WriteType {
 }
 
 @Parcelize
+data class ImportedRawFile(
+    val name: String,
+    val bytes: ByteArray,
+    val displayHex: String,
+    val sourceType: String,
+    val timestamp: Long = System.currentTimeMillis()
+) : Parcelable
+
+@Parcelize
 data class TagCopyData(
     val sourceId: String,
     val techType: String,
     val rawData: List<ByteArray>,
     val ndefMessage: ByteArray?,
+    val sourceSize: Int,
     val timestamp: Long = System.currentTimeMillis()
 ) : Parcelable
 
